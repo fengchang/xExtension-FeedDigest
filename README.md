@@ -107,7 +107,7 @@ Key: sk-or-v1-...
 ## How It Works
 
 1. **Scheduled Updates**: During your regular FreshRSS cron/scheduled feed updates, the extension activates
-2. **Feed Check**: For each feed with summarization enabled, it fetches unread articles (up to 200)
+2. **Feed Check**: For each feed with summarization enabled, it scans unread articles in pages and selects up to 200 eligible articles per maintenance run
 3. **Article Filtering**:
    - Filters out previously created summary articles
    - Identifies image-only or too-short articles (< 100 characters)
@@ -239,6 +239,8 @@ To test the extension:
 Enable detailed logging in FreshRSS and monitor:
 - `data/users/_/log.txt` or `data/users/_/log_*.txt`
 - Look for "Feed Digest:" prefixed messages
+- The feed inventory line shows every enabled feed with its ID, total article count, and cached unread count
+- Large-feed scan lines show how many rows were scanned and how many were generated summaries, already processed, newly skipped, or eligible
 
 ## Support
 

@@ -96,22 +96,44 @@ final class FeedDigestExtension extends Minz_Extension {
 			$feedDAO = FreshRSS_Factory::createFeedDao();
 			$feeds = $feedDAO->listFeeds();
 
-			// Process each feed with summarization enabled
-			$enabledCount = 0;
+			// Resolve the enabled feeds before processing so a failure in one feed cannot
+			// hide whether another feed was discovered and enabled.
+			$enabledFeeds = [];
+			$enabledFeedInventory = [];
 			foreach ($feeds as $feed) {
 				if (!$feed->attributeBoolean('feed_digest_enabled')) {
 					continue;
 				}
-				$enabledCount++;
 
+				$enabledFeeds[] = $feed;
+				$enabledFeedInventory[] = [
+					'id' => $feed->id(),
+					'name' => $feed->name(),
+					'entries' => $feed->nbEntries(),
+					'unread' => $feed->nbNotRead(),
+				];
+			}
+
+			$inventoryJson = json_encode(
+				$enabledFeedInventory,
+				JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+			);
+			Minz_Log::warning(
+				'Feed Digest: Feed inventory - discovered ' . count($feeds)
+				. ', enabled ' . count($enabledFeeds)
+				. ': ' . ($inventoryJson === false ? '[could not encode inventory]' : $inventoryJson)
+			);
+
+			// Process each feed with summarization enabled
+			foreach ($enabledFeeds as $feed) {
 				$this->processFeed($feed, $apiEndpoint, $secretKey, $model, $destLanguage, $maxContentLength);
 			}
 
-			if ($enabledCount === 0) {
+			if (count($enabledFeeds) === 0) {
 				Minz_Log::warning('Feed Digest: No feeds have summarization enabled');
 			}
-		} catch (Exception $e) {
-			Minz_Log::error('Feed Digest error: ' . $e->getMessage());
+		} catch (Throwable $e) {
+			Minz_Log::error('Feed Digest error (' . get_class($e) . '): ' . $e->getMessage());
 		}
 	}
 
@@ -126,73 +148,115 @@ final class FeedDigestExtension extends Minz_Extension {
 			// Get batch size for this feed (default 10)
 			$batchSize = $feed->attributeInt('feed_digest_batch_size') ?: 10;
 
-			// Fetch plenty of articles (max 200)
-			$fetchLimit = 200;
+			// Keep at most 200 candidates per maintenance run, but page through all
+			// unread rows to find them. Filtering only the first 200 unread rows causes
+			// old generated summaries and annotated articles to permanently hide newer
+			// articles in large feeds.
+			$candidateLimit = 200;
+			$pageSize = 200;
+			$offset = 0;
+			$pagesScanned = 0;
+			$rowsScanned = 0;
+			$summaryArticles = 0;
+			$alreadyProcessedArticles = 0;
+			$candidateLimitReached = false;
+			$worthSummarizing = [];
+			$skippedArticles = 0;
 
-			// Get unread articles for this feed
-			$entries = iterator_to_array(
-				$entryDAO->listWhere('f', $feed->id(), FreshRSS_Entry::STATE_NOT_READ,
-				                    order: 'ASC', limit: $fetchLimit)
-			);
+			do {
+				$entries = iterator_to_array(
+					$entryDAO->listWhere('f', $feed->id(), FreshRSS_Entry::STATE_NOT_READ,
+					                    order: 'ASC', limit: $pageSize, offset: $offset),
+					false
+				);
 
-			// Skip if no unread articles
-			if (empty($entries)) {
+				if (empty($entries)) {
+					break;
+				}
+
+				$pagesScanned++;
+				$pageRowCount = count($entries);
+				$rowsScanned += $pageRowCount;
+
+				foreach ($entries as $entry) {
+					if ($this->isSummaryArticle($entry)) {
+						$summaryArticles++;
+						continue;
+					}
+
+					if ($this->isAlreadyProcessed($entry)) {
+						$alreadyProcessedArticles++;
+						continue;
+					}
+
+					$skipReason = $this->getSkipReason($entry);
+					if ($skipReason === null) {
+						$worthSummarizing[] = $entry;
+
+						if (count($worthSummarizing) >= $candidateLimit) {
+							$candidateLimitReached = true;
+							break;
+						}
+						continue;
+					}
+
+					$skippedArticles++;
+					$originalContent = $entry->content();
+
+					// Add an explanatory note once. On later runs the marker makes
+					// this row count as already processed and pagination moves past it.
+					if (strpos($originalContent, 'Feed Digest:</strong> This article was not summarized') === false) {
+						$note = '<div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 10px; margin-bottom: 15px;">'
+						      . '<strong>Feed Digest:</strong> This article was not summarized. Reason: '
+						      . htmlspecialchars($skipReason, ENT_QUOTES, 'UTF-8') . '</div>';
+
+						$newContent = $note . $originalContent;
+						$entry->_content($newContent);
+						$entry->_hash(md5($newContent));
+						$entry->_lastSeen(time());
+
+						if (!$entryDAO->updateEntry($entry->toArray())) {
+							Minz_Log::error(
+								"Feed Digest: Failed to annotate skipped article {$entry->id()}"
+								. " for feed #{$feed->id()} {$feed->name()}"
+							);
+						}
+					}
+				}
+
+				if ($candidateLimitReached || $pageRowCount < $pageSize) {
+					break;
+				}
+
+				$offset += $pageRowCount;
+			} while (true);
+
+			if ($rowsScanned === 0) {
+				Minz_Log::warning(
+					"Feed Digest: Skipping #{$feed->id()} {$feed->name()} - unread query returned no articles"
+					. " (cached unread: {$feed->nbNotRead()})"
+				);
 				return;
 			}
 
-			// Filter out summary articles (those we previously created) and already-processed articles
-			$nonSummaryEntries = [];
-
-			foreach ($entries as $entry) {
-				if ($this->isSummaryArticle($entry)) {
-					continue; // Skip summary articles we created
-				}
-				if ($this->isAlreadyProcessed($entry)) {
-					continue; // Skip articles already processed (prevents infinite API calls)
-				}
-				$nonSummaryEntries[] = $entry;
-			}
-
-			// Filter articles: separate worth summarizing vs. too short/image-only
-			$worthSummarizing = [];
-			$skippedArticles = [];
-
-			foreach ($nonSummaryEntries as $entry) {
-				$skipReason = $this->getSkipReason($entry);
-				if ($skipReason === null) {
-					$worthSummarizing[] = $entry;
-				} else {
-					$skippedArticles[] = array('entry' => $entry, 'reason' => $skipReason);
-				}
-			}
-
-			// Add explanatory notes to skipped articles (only if not already added)
-			foreach ($skippedArticles as $skipped) {
-				$entry = $skipped['entry'];
-				$reason = $skipped['reason'];
-				$originalContent = $entry->content();
-
-				// Check if note was already added to avoid duplicates on subsequent updates
-				if (strpos($originalContent, 'Feed Digest:</strong> This article was not summarized') === false) {
-					$note = '<div style="background-color: #fff3cd; border-left: 4px solid #ffc107; padding: 10px; margin-bottom: 15px;">'
-					      . '<strong>Feed Digest:</strong> This article was not summarized. Reason: ' . htmlspecialchars($reason, ENT_QUOTES, 'UTF-8')
-					      . '</div>';
-
-					$newContent = $note . $originalContent;
-					$entry->_content($newContent);
-					$entry->_hash(md5($newContent)); // Update hash since content changed
-					$entry->_lastSeen(time()); // Update lastSeen timestamp
-
-					$entryDAO->updateEntry($entry->toArray());
-				}
-			}
-
 			$totalWorthy = count($worthSummarizing);
-			$totalImageOnly = count($skippedArticles);
+			$scanStats = "cached unread: {$feed->nbNotRead()}, scanned: {$rowsScanned} in {$pagesScanned} page(s)"
+			           . ", candidates: {$totalWorthy}, generated summaries/translations: {$summaryArticles}"
+			           . ", already processed: {$alreadyProcessedArticles}, newly skipped: {$skippedArticles}"
+			           . ', candidate cap reached: ' . ($candidateLimitReached ? 'yes' : 'no');
+
+			if ($pagesScanned > 1) {
+				Minz_Log::warning("Feed Digest: Large-feed scan #{$feed->id()} {$feed->name()} - {$scanStats}");
+			} else {
+				Minz_Log::notice("Feed Digest: Scan #{$feed->id()} {$feed->name()} - {$scanStats}");
+			}
 
 			// Check if we have enough articles to process at least one batch
 			if ($totalWorthy < $batchSize) {
-				Minz_Log::warning("Feed Digest: Skipping {$feed->name()} - only {$totalWorthy} articles worth summarizing (batch size: {$batchSize})");
+				Minz_Log::warning(
+					"Feed Digest: Skipping #{$feed->id()} {$feed->name()} - only {$totalWorthy} articles worth summarizing"
+					. " (batch size: {$batchSize}; {$scanStats})"
+				);
 				return; // Don't mark as read, wait for more articles
 			}
 
@@ -220,20 +284,28 @@ final class FeedDigestExtension extends Minz_Extension {
 
 					$totalProcessed += count($batch);
 
-				} catch (Exception $e) {
-					Minz_Log::error("Feed Digest: Batch #{$batchNumber} failed for {$feed->name()}: " . $e->getMessage());
+				} catch (Throwable $e) {
+					Minz_Log::error(
+						"Feed Digest: Batch #{$batchNumber} failed for #{$feed->id()} {$feed->name()}"
+						. ' (' . get_class($e) . '): ' . $e->getMessage()
+					);
 					// This batch failed, but continue with next batch
 					// Failed articles stay unread and will be retried next time
 				}
 			}
 
 			$remainingWorthy = count($worthSummarizing);
-			$totalRemaining = $remainingWorthy + $totalImageOnly;
 
-			Minz_Log::notice("Feed Digest: {$feed->name()} complete - processed {$totalProcessed} articles in {$batchNumber} batches, {$totalRemaining} left unread ({$remainingWorthy} waiting for batch, {$totalImageOnly} image-only)");
+			Minz_Log::notice(
+				"Feed Digest: #{$feed->id()} {$feed->name()} complete - processed {$totalProcessed} articles"
+				. " in {$batchNumber} batches, {$remainingWorthy} selected candidates waiting for a full batch; {$scanStats}"
+			);
 
-		} catch (Exception $e) {
-			Minz_Log::error("Feed Digest error for feed {$feed->name()}: " . $e->getMessage());
+		} catch (Throwable $e) {
+			Minz_Log::error(
+				"Feed Digest error for feed #{$feed->id()} {$feed->name()}"
+				. ' (' . get_class($e) . '): ' . $e->getMessage()
+			);
 			// Articles stay unread - will retry next time
 		}
 	}
